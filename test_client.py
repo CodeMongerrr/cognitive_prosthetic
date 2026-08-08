@@ -42,7 +42,9 @@ def test_chat(prompt):
             print("="*60)
             print(data["response"])
             print("="*60)
-            return True
+            return {
+                "success": True
+            }
         else:
             print(f"✗ Error: {data.get('error')}")
             return False
@@ -52,6 +54,40 @@ def test_chat(prompt):
         return False
     except Exception as e:
         print(f"✗ Request failed: {e}")
+        return False
+
+def test_chat_stream(prompt):
+    """Test streaming endpoint"""
+    print(f"\nSending streaming prompt: '{prompt}'")
+    print("Streaming response...\n")
+    print("="*60)
+    try:
+        response = requests.post(
+            f"{BASE_URL}/chat-stream",
+            json={"prompt": prompt},
+            stream=True,
+            timeout=180
+        )
+        for line in response.iter_lines():
+            if line:
+                decoded_line = line.decode('utf-8')
+                if decoded_line.startswith("data: "):
+                    data_str = decoded_line[6:]
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        data_json = json.loads(data_str)
+                        if "chunk" in data_json:
+                            sys.stdout.write(data_json["chunk"])
+                            sys.stdout.flush()
+                        elif "error" in data_json:
+                            print(f"\n✗ Error: {data_json['error']}")
+                    except Exception:
+                        pass
+        print("\n" + "="*60)
+        return True
+    except Exception as e:
+        print(f"\n✗ Streaming failed: {e}")
         return False
 
 def test_new_chat():

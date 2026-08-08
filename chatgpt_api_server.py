@@ -3,7 +3,7 @@
 ChatGPT Web API Server (Thread-safe version)
 Uses a single dedicated thread for all Playwright operations
 """
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response, stream_with_context
 from flask_cors import CORS
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 import threading
@@ -11,6 +11,7 @@ import queue
 import time
 import random
 import logging
+import json
 import os
 import sys
 
@@ -119,6 +120,9 @@ def browser_worker():
             if task_type == 'send_message':
                 result = send_message(page, task['prompt'])
                 result_queue.put(result)
+
+            elif task_type == 'stream_message':
+                send_message_stream(page, task['prompt'], task['chunk_queue'])
 
             elif task_type == 'new_chat':
                 result = start_new_chat(page)
@@ -273,6 +277,113 @@ def send_message(page, prompt_text):
         logging.error(f"❌ Error: {e}")
         return {"success": False, "error": str(e)}
 
+def send_message_stream(page, prompt_text, chunk_queue):
+    """Send message and stream text chunks into chunk_queue as they arrive"""
+    try:
+        logging.info(f"📤 Streaming prompt: {prompt_text[:100]}...")
+
+        # Find textarea
+        textarea = find_textarea(page, timeout=15)
+        if not textarea:
+            chunk_queue.put({"type": "error", "error": "Could not find chat input"})
+            return
+
+        # Fill input instantly
+        textarea.click()
+        textarea.fill(prompt_text)
+
+        # Record assistant message count prior to sending
+        prev_assistant_count = 0
+        try:
+            prev_assistant_count = len(page.locator('[data-message-author-role="assistant"]').all())
+        except Exception:
+            pass
+
+        # Send message
+        page.keyboard.press("Enter")
+        logging.info("✓ Message sent, streaming response...")
+
+        stop_selectors = [
+            'button[data-testid="stop-button"]',
+            'button[data-testid*="stop"]',
+            'button[aria-label*="Stop"]',
+            'button[aria-label*="stop"]',
+            'button[aria-label*="Stop generating"]',
+            'button[aria-label*="Stop streaming"]'
+        ]
+
+        def is_stop_visible():
+            for sel in stop_selectors:
+                try:
+                    btn = page.locator(sel).first
+                    if btn and btn.is_visible():
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        def get_last_response():
+            try:
+                messages = page.locator('[data-message-author-role="assistant"]').all()
+                if len(messages) > 0:
+                    return messages[-1].inner_text()
+            except Exception:
+                pass
+            try:
+                articles = page.locator('article').all()
+                if len(articles) >= 2:
+                    return articles[-1].inner_text()
+            except Exception:
+                pass
+            return ""
+
+        start_time = time.time()
+        max_timeout = 180
+        sent_length = 0
+        stable_count = 0
+        response_started = False
+        last_full_text = ""
+
+        while time.time() - start_time < max_timeout:
+            time.sleep(0.15)
+            current_text = get_last_response()
+            stop_btn_active = is_stop_visible()
+
+            if stop_btn_active:
+                response_started = True
+
+            if current_text:
+                if not response_started:
+                    try:
+                        current_count = len(page.locator('[data-message-author-role="assistant"]').all())
+                        if current_count > prev_assistant_count:
+                            response_started = True
+                    except Exception:
+                        pass
+
+                if len(current_text) > sent_length:
+                    new_chunk = current_text[sent_length:]
+                    sent_length = len(current_text)
+                    chunk_queue.put({"type": "chunk", "content": new_chunk})
+                    stable_count = 0
+                    last_full_text = current_text
+                    response_started = True
+                elif current_text == last_full_text and response_started:
+                    stable_count += 1
+
+                if response_started and stable_count >= 5 and not stop_btn_active:
+                    if len(current_text) > sent_length:
+                        new_chunk = current_text[sent_length:]
+                        chunk_queue.put({"type": "chunk", "content": new_chunk})
+                    logging.info("✓ Stream complete!")
+                    break
+
+        chunk_queue.put({"type": "end"})
+
+    except Exception as e:
+        logging.error(f"❌ Stream error: {e}")
+        chunk_queue.put({"type": "error", "error": str(e)})
+
 def start_new_chat(page):
     """Start a new chat"""
     try:
@@ -288,15 +399,57 @@ def start_new_chat(page):
     except Exception as e:
         return {"success": False, "error": str(e)}
 
-@app.route('/chat', methods=['POST'])
-def chat():
-    """Send a prompt to ChatGPT"""
+@app.route('/chat-stream', methods=['POST'])
+def chat_stream():
+    """Stream response from ChatGPT using Server-Sent Events (SSE)"""
     if not is_ready:
         return jsonify({"success": False, "error": "Server not ready"}), 503
 
     data = request.get_json()
     if not data or 'prompt' not in data:
         return jsonify({"success": False, "error": "Missing 'prompt' field"}), 400
+
+    prompt = data['prompt']
+    if not isinstance(prompt, str) or not prompt.strip():
+        return jsonify({"success": False, "error": "Prompt must be non-empty string"}), 400
+
+    chunk_q = queue.Queue()
+    task_queue.put({'type': 'stream_message', 'prompt': prompt, 'chunk_queue': chunk_q})
+
+    def generate():
+        while True:
+            try:
+                item = chunk_q.get(timeout=180)
+                item_type = item.get('type')
+                if item_type == 'chunk':
+                    payload = json.dumps({"chunk": item.get('content')})
+                    yield f"data: {payload}\n\n"
+                elif item_type == 'end':
+                    yield "data: [DONE]\n\n"
+                    break
+                elif item_type == 'error':
+                    payload = json.dumps({"error": item.get('error')})
+                    yield f"data: {payload}\n\n"
+                    break
+            except queue.Empty:
+                payload = json.dumps({"error": "Streaming timed out"})
+                yield f"data: {payload}\n\n"
+                break
+
+    return Response(stream_with_context(generate()), mimetype='text/event-stream')
+
+@app.route('/chat', methods=['POST'])
+def chat():
+    """Send a prompt to ChatGPT (supports stream=True option)"""
+    if not is_ready:
+        return jsonify({"success": False, "error": "Server not ready"}), 503
+
+    data = request.get_json()
+    if not data or 'prompt' not in data:
+        return jsonify({"success": False, "error": "Missing 'prompt' field"}), 400
+
+    if data.get('stream') is True:
+        return chat_stream()
 
     prompt = data['prompt']
     if not isinstance(prompt, str) or not prompt.strip():
@@ -356,6 +509,7 @@ def status():
         "profile_path": load_profile_path(),
         "endpoints": {
             "chat": "POST /chat",
+            "chat_stream": "POST /chat-stream",
             "new_chat": "POST /new-chat",
             "health": "GET /health",
             "status": "GET /status"
@@ -391,12 +545,13 @@ if __name__ == '__main__':
     print("="*60)
     print("\nEndpoints:")
     print("  POST http://localhost:5001/chat")
+    print("  POST http://localhost:5001/chat-stream (SSE Streaming)")
     print("  POST http://localhost:5001/new-chat")
     print("  GET  http://localhost:5001/health")
-    print("\nExample:")
-    print('  curl -X POST http://localhost:5001/chat \\')
+    print("\nExample (Streaming):")
+    print('  curl -X POST http://localhost:5001/chat-stream \\')
     print('       -H "Content-Type: application/json" \\')
-    print('       -d \'{"prompt": "Hello!"}\'')
+    print('       -d \'{"prompt": "Tell me a story"}\'')
     print("\n" + "="*60 + "\n")
 
     try:
