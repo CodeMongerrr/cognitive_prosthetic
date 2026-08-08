@@ -9,6 +9,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 import threading
 import queue
 import time
+import random
 import logging
 import os
 import sys
@@ -52,18 +53,33 @@ def browser_worker():
             profile_path,
             headless=False,
             viewport={"width": 1280, "height": 900},
+            user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             args=[
                 '--disable-blink-features=AutomationControlled',
                 '--disable-dev-shm-usage',
-                '--no-sandbox'
+                '--no-sandbox',
+                '--disable-infobars'
             ]
         )
+
+        # Mask navigator.webdriver in all pages
+        browser_context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', {
+                get: () => undefined
+            });
+            Object.defineProperty(navigator, 'plugins', {
+                get: () => [1, 2, 3, 4, 5]
+            });
+            Object.defineProperty(navigator, 'languages', {
+                get: () => ['en-US', 'en']
+            });
+        """)
 
         page = browser_context.pages[0] if browser_context.pages else browser_context.new_page()
 
         logging.info("🌐 Navigating to ChatGPT...")
         page.goto("https://chat.openai.com", wait_until="domcontentloaded", timeout=30000)
-        time.sleep(3)
+        time.sleep(2)
     except Exception as e:
         startup_error = f"Browser failed to start: {e}"
         logging.error(f"❌ {startup_error}")
@@ -121,12 +137,13 @@ def find_textarea(page, timeout=10):
     start_time = time.time()
 
     selectors = [
+        '#prompt-textarea',
+        'div[contenteditable="true"]',
         'textarea[placeholder*="Message"]',
         'textarea[placeholder*="message"]',
         'textarea[data-id="root"]',
         'textarea[id*="prompt"]',
-        'textarea',
-        'div[contenteditable="true"]'
+        'textarea'
     ]
 
     while time.time() - start_time < timeout:
@@ -135,16 +152,15 @@ def find_textarea(page, timeout=10):
                 elements = page.locator(selector).all()
                 for elem in elements:
                     if elem.is_visible():
-                        logging.info(f"✓ Found input: {selector}")
                         return elem
-            except:
+            except Exception:
                 pass
-        time.sleep(0.5)
+        time.sleep(0.2)
 
     return None
 
 def send_message(page, prompt_text):
-    """Send message and get response"""
+    """Send message and get response efficiently without fixed delays"""
     try:
         logging.info(f"📤 Sending: {prompt_text[:100]}...")
 
@@ -153,63 +169,94 @@ def send_message(page, prompt_text):
         if not textarea:
             return {"success": False, "error": "Could not find chat input"}
 
-        # Click and type
+        # Fill input instantly
         textarea.click()
-        time.sleep(0.3)
+        textarea.fill(prompt_text)
 
-        # Clear and type message
-        textarea.fill("")
-        time.sleep(0.2)
-        textarea.type(prompt_text, delay=20)
-        time.sleep(0.5)
+        # Record assistant message count prior to sending
+        prev_assistant_count = 0
+        try:
+            prev_assistant_count = len(page.locator('[data-message-author-role="assistant"]').all())
+        except Exception:
+            pass
 
-        # Send
+        # Send message
         page.keyboard.press("Enter")
         logging.info("✓ Message sent, waiting for response...")
 
-        time.sleep(3)
+        stop_selectors = [
+            'button[data-testid="stop-button"]',
+            'button[data-testid*="stop"]',
+            'button[aria-label*="Stop"]',
+            'button[aria-label*="stop"]',
+            'button[aria-label*="Stop generating"]',
+            'button[aria-label*="Stop streaming"]'
+        ]
 
-        # Wait for response completion
-        try:
-            # Wait for stop button to appear
-            page.wait_for_selector(
-                'button[aria-label*="Stop"], button[aria-label*="stop"]',
-                timeout=5000,
-                state='visible'
-            )
-            logging.info("✓ Response started...")
+        def is_stop_visible():
+            for sel in stop_selectors:
+                try:
+                    btn = page.locator(sel).first
+                    if btn and btn.is_visible():
+                        return True
+                except Exception:
+                    pass
+            return False
 
-            # Wait for it to disappear (response complete)
-            page.wait_for_selector(
-                'button[aria-label*="Stop"], button[aria-label*="stop"]',
-                timeout=180000,
-                state='hidden'
-            )
-            logging.info("✓ Response complete!")
-        except:
-            logging.warning("Stop button not detected, using time-based wait...")
-            time.sleep(5)
-
-        time.sleep(1.5)
-
-        # Extract response
-        response_text = None
-
-        # Try multiple extraction methods
-        try:
-            messages = page.locator('[data-message-author-role="assistant"]').all()
-            if messages:
-                response_text = messages[-1].inner_text()
-        except:
-            pass
-
-        if not response_text:
+        def get_last_response():
+            try:
+                messages = page.locator('[data-message-author-role="assistant"]').all()
+                if len(messages) > 0:
+                    return messages[-1].inner_text().strip()
+            except Exception:
+                pass
             try:
                 articles = page.locator('article').all()
                 if len(articles) >= 2:
-                    response_text = articles[-1].inner_text()
-            except:
+                    return articles[-1].inner_text().strip()
+            except Exception:
                 pass
+            return None
+
+        # Wait for streaming to start & finish dynamically
+        start_time = time.time()
+        max_timeout = 180
+        last_text = ""
+        stable_count = 0
+        response_started = False
+
+        while time.time() - start_time < max_timeout:
+            time.sleep(0.3)
+            current_text = get_last_response()
+            stop_btn_active = is_stop_visible()
+
+            if stop_btn_active:
+                response_started = True
+
+            if current_text and current_text != "":
+                if not response_started:
+                    try:
+                        current_count = len(page.locator('[data-message-author-role="assistant"]').all())
+                        if current_count > prev_assistant_count:
+                            response_started = True
+                    except Exception:
+                        pass
+
+                if current_text == last_text:
+                    stable_count += 1
+                else:
+                    stable_count = 0
+                    last_text = current_text
+                    response_started = True
+
+                # When text is stable for 3 checks (~0.9s) and stop button is not active, streaming is complete
+                if response_started and stable_count >= 3 and not stop_btn_active:
+                    logging.info("✓ Response complete!")
+                    break
+            else:
+                stable_count = 0
+
+        response_text = get_last_response()
 
         if not response_text:
             return {"success": False, "error": "Could not extract response"}
@@ -218,7 +265,7 @@ def send_message(page, prompt_text):
 
         return {
             "success": True,
-            "response": response_text.strip(),
+            "response": response_text,
             "prompt": prompt_text
         }
 
